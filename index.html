@@ -72,6 +72,12 @@ async function detectStructuralCropBounds(image, report = () => {}) {
   if(!ctx) throw new Error("解析用Canvasを作成できません");
   ctx.drawImage(image,0,0,width,height);
   const pixels=ctx.getImageData(0,0,width,height).data;
+  // RGBA8の全画素を可逆なBase64で保持する（省略・縮小なし）。
+  const bytes=new Uint8Array(pixels.buffer,pixels.byteOffset,pixels.byteLength);
+  let binary="";
+  const chunkSize=0x8000;
+  for(let i=0;i<bytes.length;i+=chunkSize) binary+=String.fromCharCode(...bytes.subarray(i,Math.min(i+chunkSize,bytes.length)));
+  report({type:"pixel-data",format:"RGBA8",encoding:"base64",byteLength:bytes.length,data:btoa(binary)});
 
   const CONFIG={
     sampleCount:Math.min(160,Math.max(64,Math.round(Math.max(width,height)/8))),
@@ -189,7 +195,7 @@ async function detectStructuralCropBounds(image, report = () => {}) {
 
 const fileEl=document.getElementById("file"),runEl=document.getElementById("run"),view=document.getElementById("view"),ctx=view.getContext("2d"),logs=document.getElementById("logs");
 const empty=document.getElementById("empty"),showScan=document.getElementById("showScan");
-let image=null,events=[],lastBox=null,lastReport=null,currentFile=null;
+let image=null,events=[],lastBox=null,lastReport=null,currentFile=null,sourceImageDataUrl=null,pixelDataBase64=null;
 function log(type,title,detail){
  const el=document.createElement("div");el.className="log";
  const b=document.createElement("b");b.textContent=title;
@@ -232,7 +238,7 @@ function draw(){
 fileEl.addEventListener("change",()=>{
  const f=fileEl.files?.[0];if(!f)return;
  const url=URL.createObjectURL(f),im=new Image();
- im.onload=()=>{image=im;currentFile={name:f.name,type:f.type,size:f.size};lastBox=null;events=[];lastReport=null;document.getElementById("copyLog").disabled=true;view.hidden=false;empty.hidden=true;document.getElementById("size").textContent=im.naturalWidth+" × "+im.naturalHeight;document.getElementById("pixels").textContent=(im.naturalWidth*im.naturalHeight).toLocaleString();document.getElementById("status").textContent="未実行";document.getElementById("sides").textContent="—";document.getElementById("resultText").textContent="画像を読み込みました。方式3を実行できます。";logs.innerHTML="";draw();runEl.disabled=false;URL.revokeObjectURL(url)};
+ im.onload=()=>{image=im;currentFile={name:f.name,type:f.type,size:f.size};sourceImageDataUrl=null;pixelDataBase64=null;const reader=new FileReader();reader.onload=()=>{sourceImageDataUrl=String(reader.result)};reader.readAsDataURL(f);lastBox=null;events=[];lastReport=null;document.getElementById("copyLog").disabled=true;view.hidden=false;empty.hidden=true;document.getElementById("size").textContent=im.naturalWidth+" × "+im.naturalHeight;document.getElementById("pixels").textContent=(im.naturalWidth*im.naturalHeight).toLocaleString();document.getElementById("status").textContent="未実行";document.getElementById("sides").textContent="—";document.getElementById("resultText").textContent="画像を読み込みました。方式3を実行できます。";logs.innerHTML="";draw();runEl.disabled=false;URL.revokeObjectURL(url)};
  im.onerror=()=>{URL.revokeObjectURL(url);alert("画像を読み込めませんでした")};im.src=url;
 });
 runEl.addEventListener("click",async()=>{
@@ -241,12 +247,12 @@ runEl.addEventListener("click",async()=>{
  const started=performance.now();
  try{
   const result=await detectStructuralCropBounds(image,e=>{
-   events.push(e);const [title,detail]=describe(e);log(e.type,title,detail);
+   if(e.type==="pixel-data"){pixelDataBase64=e.data;return;}events.push(e);const [title,detail]=describe(e);log(e.type,title,detail);
    if(e.type==="result")lastBox=e.box;
    draw();
   });
   const elapsed=(performance.now()-started)/1000;
-  lastReport={schemaVersion:1,algorithm:"edge-texture-transition-v2",createdAt:new Date().toISOString(),image:currentFile,dimensions:{width:image.naturalWidth,height:image.naturalHeight,pixels:image.naturalWidth*image.naturalHeight},thresholds:"CONFIG is included in the info event",events:[...events],finalResult:result?{status:"success",normalizedRect:result}:{status:"not-found"},elapsedSeconds:elapsed};
+  lastReport={schemaVersion:2,algorithm:"edge-texture-transition-v2",createdAt:new Date().toISOString(),image:currentFile,dimensions:{width:image.naturalWidth,height:image.naturalHeight,pixels:image.naturalWidth*image.naturalHeight},sourceImage:{encoding:"data-url-base64",complete:!!sourceImageDataUrl,data:sourceImageDataUrl},decodedPixels:{format:"RGBA8",encoding:"base64",byteLength:image.naturalWidth*image.naturalHeight*4,complete:!!pixelDataBase64,data:pixelDataBase64},thresholds:"CONFIG is included in the info event",events:[...events],finalResult:result?{status:"success",normalizedRect:result}:{status:"not-found"},elapsedSeconds:elapsed};
   document.getElementById("copyLog").disabled=false;
   document.getElementById("status").textContent=result?"成功":"失敗";
   document.getElementById("status").className=result?"good":"bad";
@@ -263,7 +269,8 @@ runEl.addEventListener("click",async()=>{
 });
 document.getElementById("copyLog").addEventListener("click",async()=>{
  if(!lastReport)return;
- const text=JSON.stringify(lastReport,null,2);
+ if(!lastReport.sourceImage?.complete||!lastReport.decodedPixels?.complete){alert("画像データの準備が完了していません。画像を選び直して再実行してください。");return;}
+ const text=JSON.stringify(lastReport);
  try{await navigator.clipboard.writeText(text);const b=document.getElementById("copyLog");const original=b.textContent;b.textContent="コピーしました";setTimeout(()=>b.textContent=original,1400)}
  catch(err){const area=document.createElement("textarea");area.value=text;area.style.position="fixed";area.style.opacity="0";document.body.append(area);area.select();const ok=document.execCommand("copy");area.remove();if(ok){const b=document.getElementById("copyLog");const original=b.textContent;b.textContent="コピーしました";setTimeout(()=>b.textContent=original,1400)}else alert("コピーできませんでした。ブラウザの権限を確認してください。")}
 });
