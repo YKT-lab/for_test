@@ -326,6 +326,7 @@ async function detectStructuralCropBounds(image, report = () => {}) {
       if (matchingRuns.length) {
         boundaries[side.name] = depth + 1;
         confirmedSides.add(side.name);
+        report({type:"confirmed", side:side.name, depth:depth+1, score:matchingRuns[0].score});
         break;
       }
     }
