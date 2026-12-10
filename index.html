@@ -136,7 +136,7 @@ async function detectStructuralCropBounds(image, report = () => {}) {
         break;
       }
     }
-    const event={type:"edge-profile",side,length:p.length,maxDepth:p.maxDepth,sampleCount:n,baseTexture,baseEdge,threshold,minDepth,transition:found,rows:p.rows};
+    const event={type:"edge-profile",side,length:p.length,maxDepth:p.maxDepth,sampleCount:p.rows[0]?.samples?.length||0,baseTexture,baseEdge,threshold,minDepth,transition:found,rows:p.rows};
     report(event);
     if(!found){
       report({type:"edge-rejected",side,reason:"外側の低テクスチャ領域から内側への持続的な変化を確認できない"});
