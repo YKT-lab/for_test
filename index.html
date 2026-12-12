@@ -35,17 +35,18 @@ h2{font-size:16px;margin:0 0 12px}.hint{font-size:12px;color:var(--muted);margin
 <section class="panel">
 <div class="controls">
 <input id="file" type="file" accept="image/*">
-<button id="run" disabled>方式3を実行</button>
+<button id="run" disabled>指定範囲を細かく調整</button>
+<button id="resetSelection" disabled style="background:#64748b">範囲を解除</button>
 <button id="copyLog" disabled style="background:#465266">結果をJSON形式でコピー</button>
 
 </div>
-<div class="hint">画像はブラウザ内だけで処理します。サーバーへのアップロードは行いません。高解像度画像ではメモリを多く使う場合があります。</div>
+<div class="hint">画像上をドラッグして大まかな切り抜き範囲を指定してください。その範囲の内側だけを解析します。画像はブラウザ内だけで処理されます。</div>
 </section>
 <div class="grid">
 <section class="panel">
 <h2>画像と検出結果</h2>
 <div class="preview-wrap"><div id="empty" class="empty">画像を選択してください</div><canvas id="view" hidden></canvas></div>
-<div class="hint" id="resultText">まだ検出していません。</div>
+<div class="hint" id="resultText">画像を選択し、画像上をドラッグして解析範囲を指定してください。</div>
 </section>
 <section class="panel">
 <h2>画像情報・判定</h2>
@@ -55,7 +56,7 @@ h2{font-size:16px;margin:0 0 12px}.hint{font-size:12px;color:var(--muted);margin
 <div class="stat"><small>検出結果</small><strong id="status">未実行</strong></div>
 
 </div>
-<div class="hint">解析解像度は元画像と同じです。解析用Canvasに元画像をそのまま描画します。</div>
+<div class="hint">青枠：ユーザー指定範囲／緑枠：自動調整後の範囲。検出に失敗した場合は青枠を維持します。</div>
 </section>
 </div>
 <section class="panel"><h2>処理ログ</h2><div id="logs"><div class="empty">実行すると、処理段階ごとのログがここに表示されます。</div></div></section>
@@ -92,6 +93,7 @@ async function detectStructuralCropBounds(image, report = () => {}) {
     minInteriorAreaRatio:0.012,
     sideSampleRatio:0.62
   };
+  report({type:"info",width:sourceWidth,height:sourceHeight,pixels:sourceWidth*sourceHeight,analysisWidth:width,analysisHeight:height,config:CONFIG});
   const count=width*height;
   const r=new Float32Array(count),g=new Float32Array(count),b=new Float32Array(count),valid=new Uint8Array(count);
   for(let i=0,p=0;i<count;i++,p+=4){
@@ -241,9 +243,16 @@ async function detectStructuralCropBounds(image, report = () => {}) {
   return result;
 }
 
-const fileEl=document.getElementById("file"),runEl=document.getElementById("run"),view=document.getElementById("view"),ctx=view.getContext("2d"),logs=document.getElementById("logs");
+const fileEl=document.getElementById("file");
+const runEl=document.getElementById("run");
+const resetEl=document.getElementById("resetSelection");
+const view=document.getElementById("view");
+const ctx=view.getContext("2d");
+const logs=document.getElementById("logs");
 const empty=document.getElementById("empty");
 let image=null,events=[],lastBox=null,lastReport=null,currentFile=null;
+let selection=null,dragStart=null,dragCurrent=null;
+
 function log(type,title,detail){
  const el=document.createElement("div");el.className="log";
  const b=document.createElement("b");b.textContent=title;
@@ -252,109 +261,170 @@ function log(type,title,detail){
 }
 function fmt(n){return typeof n==="number"?n.toFixed(4):String(n)}
 function describe(e){
- if(e.type==="info")return ["画像読込・解析準備",e.width+" × "+e.height+" px / "+e.pixels.toLocaleString()+" pixels"];
- if(e.type==="scan"||e.type==="edge-profile")return ["走査開始："+e.side,"辺の長さ "+e.length+" px / 最大走査深度 "+e.maxDepth+" px"];
- if(e.type==="candidate"||e.type==="edge-candidate")return ["境界候補："+e.side,"境界位置 "+e.depth+" px / support "+fmt(e.support)+" / 平均色差 "+fmt(e.meanEdge)+" / score "+fmt(e.score)];
- if(e.type==="no-candidate"||e.type==="edge-rejected")return ["境界不採用："+e.side,e.reason||("support "+fmt(e.support)+" / 平均色差 "+fmt(e.meanEdge))];
- if(e.type==="failure"||e.type==="pair-rejected")return ["検出失敗",e.reason||e.message];
- if(e.type==="candidate-summary")return ["候補数："+e.axis,JSON.stringify(e.top||[])];
+ if(e.type==="info")return ["解析対象を準備",e.width+" × "+e.height+" px / 解析 "+e.analysisWidth+" × "+e.analysisHeight+" px"];
+ if(e.type==="candidate-summary")return ["境界候補："+e.axis,JSON.stringify(e.top||[])];
  if(e.type==="rectangle-search")return ["矩形候補の総合評価","評価数 "+e.tested+" / 最良候補 "+(e.valid?"あり":"なし")+" / score "+fmt(e.bestScore)];
- if(e.type==="groups")return ["共通色グループ",JSON.stringify(e.groups,null,2)];
- if(e.type==="confirmed"||e.type==="edge-candidate")return ["最終確認："+e.side,"境界位置 "+e.depth+" px / score "+fmt(e.score)];
- 
- if(e.type==="result")return ["切り抜き矩形を確定",JSON.stringify(e,null,2)];
+ if(e.type==="edge-candidate")return ["境界候補："+e.side,"境界位置 "+e.depth+" px / support "+fmt(e.support)+" / 平均色差 "+fmt(e.meanEdge)];
+ if(e.type==="edge-rejected")return ["境界不採用："+e.side,e.reason||("support "+fmt(e.support)+" / 平均色差 "+fmt(e.meanEdge))];
+ if(e.type==="failure")return ["自動調整できません",e.reason];
+ if(e.type==="result")return ["内側の切り抜き範囲を確定",JSON.stringify(e,null,2)];
  return [e.type,JSON.stringify(e)];
 }
-function buildCompactReport(result, elapsedSeconds, error=null){
+function buildCompactReport(result,elapsedSeconds,error=null){
  const info=events.find(e=>e.type==="info");
- const edgeAnalysis={};
- for(const side of ["top","bottom","left","right"]){
-  const p=events.find(e=>e.type==="edge-profile"&&e.side===side);
-  const c=events.find(e=>e.type==="edge-candidate"&&e.side===side);
-  const rejected=events.find(e=>e.type==="edge-rejected"&&e.side===side);
-  edgeAnalysis[side]=p?{
-   baseTexture:p.baseTexture,
-   baseEdge:p.baseEdge,
-   threshold:p.threshold,
-   minDepth:p.minDepth,
-   maxDepth:p.maxDepth,
-   sampleCount:p.sampleCount,
-   transition:p.transition?{
-    depth:p.transition.depth,
-    textureBefore:p.transition.textureBefore,
-    textureAfter:p.transition.textureAfter,
-    edgeBefore:p.transition.edgeBefore,
-    threshold:p.transition.threshold
-   }:null,
-   status:c?"candidate":rejected?"rejected":"no-transition",
-   ...(rejected?{reason:rejected.reason}:{})
-  }:{status:"not-analyzed"};
- }
  const failure=events.find(e=>e.type==="failure");
- const pairs=events.filter(e=>e.type==="pair-rejected").map(e=>({axis:e.axis,reason:e.reason}));
  return {
-  schemaVersion:4,
-  algorithm:"color-independent-rectangle-v1",
+  schemaVersion:5,
+  algorithm:"user-region-color-independent-rectangle-v1",
   createdAt:new Date().toISOString(),
   image:currentFile,
-  dimensions:info?{width:info.width,height:info.height,pixels:info.pixels}:null,
-  config:info?.config||null,
-  edgeAnalysis,
-  pairRejections:pairs,
+  selectedRegion:selection?{...selection}:null,
+  analysisInput:info?{width:info.width,height:info.height,analysisWidth:info.analysisWidth,analysisHeight:info.analysisHeight,config:info.config}:null,
   finalResult:error?{status:"error",message:error.message||String(error)}:
-   result?{status:"success",normalizedRect:result}:
-   {status:"not-found",reason:failure?.reason||"対向する境界を確認できない"},
+   result?{status:"refined",normalizedRect:result}:
+   {status:"kept-user-selection",reason:failure?.reason||"自動調整できなかったため指定範囲を維持"},
   elapsedSeconds:elapsedSeconds??null
  };
+}
+function rectFromPoints(a,b){
+ const x=Math.min(a.x,b.x),y=Math.min(a.y,b.y);
+ return {x,y,w:Math.abs(a.x-b.x),h:Math.abs(a.y-b.y)};
 }
 function draw(){
  if(!image)return;
  const maxW=1100,maxH=760,scale=Math.min(1,maxW/image.naturalWidth,maxH/image.naturalHeight);
- view.width=Math.max(1,Math.round(image.naturalWidth*scale));view.height=Math.max(1,Math.round(image.naturalHeight*scale));
- ctx.clearRect(0,0,view.width,view.height);ctx.drawImage(image,0,0,view.width,view.height);
+ view.width=Math.max(1,Math.round(image.naturalWidth*scale));
+ view.height=Math.max(1,Math.round(image.naturalHeight*scale));
+ ctx.clearRect(0,0,view.width,view.height);
+ ctx.drawImage(image,0,0,view.width,view.height);
+ const shown=dragCurrent&&dragStart?rectFromPoints(dragStart,dragCurrent):selection;
+ if(shown){
+  const x=shown.x*view.width,y=shown.y*view.height,w=shown.w*view.width,h=shown.h*view.height;
+  ctx.save();
+  ctx.fillStyle="rgba(20,25,35,.42)";ctx.fillRect(0,0,view.width,view.height);
+  ctx.clearRect(x,y,w,h);
+  ctx.drawImage(image,shown.x*image.naturalWidth,shown.y*image.naturalHeight,shown.w*image.naturalWidth,shown.h*image.naturalHeight,x,y,w,h);
+  ctx.strokeStyle="#2463eb";ctx.lineWidth=Math.max(2,view.width/500);ctx.setLineDash([7,4]);ctx.strokeRect(x,y,w,h);
+  ctx.setLineDash([]);ctx.restore();
+ }
  if(lastBox){
   const x=lastBox.x*view.width,y=lastBox.y*view.height,w=lastBox.w*view.width,h=lastBox.h*view.height;
-  ctx.save();ctx.fillStyle="rgba(30,100,235,.13)";ctx.fillRect(x,y,w,h);ctx.strokeStyle="#1673ee";ctx.lineWidth=Math.max(2,view.width/500);ctx.strokeRect(x,y,w,h);ctx.restore();
+  ctx.save();ctx.fillStyle="rgba(22,132,91,.12)";ctx.fillRect(x,y,w,h);
+  ctx.strokeStyle="#16845b";ctx.lineWidth=Math.max(2,view.width/500);ctx.strokeRect(x,y,w,h);ctx.restore();
  }
 }
+function pointerPoint(ev){
+ const rect=view.getBoundingClientRect();
+ return {x:Math.max(0,Math.min(1,(ev.clientX-rect.left)/rect.width)),y:Math.max(0,Math.min(1,(ev.clientY-rect.top)/rect.height))};
+}
+view.addEventListener("pointerdown",ev=>{
+ if(!image)return;
+ ev.preventDefault();view.setPointerCapture(ev.pointerId);
+ dragStart=pointerPoint(ev);dragCurrent=dragStart;lastBox=null;lastReport=null;
+ document.getElementById("copyLog").disabled=true;draw();
+});
+view.addEventListener("pointermove",ev=>{
+ if(!dragStart)return;
+ dragCurrent=pointerPoint(ev);draw();
+});
+function finishSelection(ev){
+ if(!dragStart)return;
+ dragCurrent=pointerPoint(ev);
+ const next=rectFromPoints(dragStart,dragCurrent);
+ dragStart=null;dragCurrent=null;
+ if(next.w>=0.025&&next.h>=0.025){
+  selection=next;lastBox=null;runEl.disabled=false;resetEl.disabled=false;
+  document.getElementById("resultText").textContent="指定範囲を設定しました。この範囲の内側だけを解析します。";
+  document.getElementById("status").textContent="範囲指定済み";
+  document.getElementById("status").className="";
+  logs.innerHTML="";
+ }else{
+  document.getElementById("resultText").textContent="範囲が小さすぎます。もう少し大きくドラッグしてください。";
+ }
+ draw();
+}
+view.addEventListener("pointerup",finishSelection);
+view.addEventListener("pointercancel",()=>{dragStart=null;dragCurrent=null;draw();});
+
 fileEl.addEventListener("change",()=>{
  const f=fileEl.files?.[0];if(!f)return;
  const url=URL.createObjectURL(f),im=new Image();
- im.onload=()=>{image=im;currentFile={name:f.name,type:f.type,size:f.size};runEl.disabled=false;lastBox=null;events=[];lastReport=null;document.getElementById("copyLog").disabled=true;view.hidden=false;empty.hidden=true;document.getElementById("size").textContent=im.naturalWidth+" × "+im.naturalHeight;document.getElementById("pixels").textContent=(im.naturalWidth*im.naturalHeight).toLocaleString();document.getElementById("status").textContent="未実行";document.getElementById("resultText").textContent="画像を読み込みました。方式3を実行できます。";logs.innerHTML="";draw();URL.revokeObjectURL(url)};
- im.onerror=()=>{URL.revokeObjectURL(url);alert("画像を読み込めませんでした")};im.src=url;
+ im.onload=()=>{
+  image=im;currentFile={name:f.name,type:f.type,size:f.size};
+  selection=null;lastBox=null;events=[];lastReport=null;
+  runEl.disabled=true;resetEl.disabled=true;document.getElementById("copyLog").disabled=true;
+  view.hidden=false;empty.hidden=true;
+  document.getElementById("size").textContent=im.naturalWidth+" × "+im.naturalHeight;
+  document.getElementById("pixels").textContent=(im.naturalWidth*im.naturalHeight).toLocaleString();
+  document.getElementById("status").textContent="範囲未指定";
+  document.getElementById("resultText").textContent="画像上をドラッグして、大まかな切り抜き範囲を指定してください。";
+  logs.innerHTML="";draw();URL.revokeObjectURL(url);
+ };
+ im.onerror=()=>{URL.revokeObjectURL(url);alert("画像を読み込めませんでした")};
+ im.src=url;
+});
+resetEl.addEventListener("click",()=>{
+ selection=null;lastBox=null;lastReport=null;runEl.disabled=true;resetEl.disabled=true;
+ document.getElementById("copyLog").disabled=true;
+ document.getElementById("status").textContent="範囲未指定";
+ document.getElementById("resultText").textContent="画像上をドラッグして範囲を指定してください。";
+ logs.innerHTML="";draw();
 });
 runEl.addEventListener("click",async()=>{
- if(!image)return;
- runEl.disabled=true;document.getElementById("copyLog").disabled=true;logs.innerHTML="";events=[];lastBox=null;lastReport=null;draw();
+ if(!image||!selection)return;
+ runEl.disabled=true;document.getElementById("copyLog").disabled=true;
+ logs.innerHTML="";events=[];lastBox={...selection};lastReport=null;draw();
  const started=performance.now();
  try{
-  const result=await detectStructuralCropBounds(image,e=>{
+  const sx=Math.round(selection.x*image.naturalWidth);
+  const sy=Math.round(selection.y*image.naturalHeight);
+  const sw=Math.max(1,Math.round(selection.w*image.naturalWidth));
+  const sh=Math.max(1,Math.round(selection.h*image.naturalHeight));
+  const cropCanvas=document.createElement("canvas");
+  cropCanvas.width=sw;cropCanvas.height=sh;
+  const cropCtx=cropCanvas.getContext("2d",{willReadFrequently:true});
+  if(!cropCtx)throw new Error("指定範囲の解析用Canvasを作成できません");
+  cropCtx.drawImage(image,sx,sy,sw,sh,0,0,sw,sh);
+  const localResult=await detectStructuralCropBounds(cropCanvas,e=>{
    events.push(e);const [title,detail]=describe(e);log(e.type,title,detail);
-   if(e.type==="result")lastBox=e.box;
-   draw();
   });
   const elapsed=(performance.now()-started)/1000;
-  lastReport=buildCompactReport(result,elapsed);
+  let refined=null;
+  if(localResult){
+   refined={x:selection.x+localResult.x*selection.w,y:selection.y+localResult.y*selection.h,w:localResult.w*selection.w,h:localResult.h*selection.h};
+   lastBox=refined;
+   document.getElementById("status").textContent="自動調整成功";
+   document.getElementById("status").className="good";
+   document.getElementById("resultText").textContent="指定範囲の内側で境界を検出し、緑枠まで細かく調整しました。";
+  }else{
+   lastBox={...selection};
+   document.getElementById("status").textContent="指定範囲を維持";
+   document.getElementById("status").className="bad";
+   document.getElementById("resultText").textContent="内側の境界を十分に検出できなかったため、自動変更せず指定範囲を維持しました。";
+  }
+  draw();
+  lastReport=buildCompactReport(refined,elapsed);
   document.getElementById("copyLog").disabled=false;
-  document.getElementById("status").textContent=result?"成功":"失敗";
-  document.getElementById("status").className=result?"good":"bad";
-  document.getElementById("resultText").textContent=result?"検出成功：青枠が最終的な切り抜き範囲です。":"検出できませんでした。ログの「検出失敗」または候補なしの辺を確認してください。";
-  log("time","処理時間",elapsed+" 秒");
+  log("selection","ユーザー指定範囲","元画像に対する正規化座標："+JSON.stringify(selection));
+  log("final","最終範囲",JSON.stringify(lastBox));
+  log("time","処理時間",elapsed.toFixed(3)+" 秒");
  }catch(err){
+  lastBox={...selection};draw();
   lastReport=buildCompactReport(null,null,err);
   document.getElementById("copyLog").disabled=false;
-  document.getElementById("status").textContent="エラー";document.getElementById("status").className="bad";
+  document.getElementById("status").textContent="エラー・指定範囲を維持";
+  document.getElementById("status").className="bad";
+  document.getElementById("resultText").textContent="処理中にエラーが発生したため、指定範囲を維持しました。";
   log("error","処理中にエラー",err?.stack||err?.message||String(err));
  }finally{runEl.disabled=false}
 });
 document.getElementById("copyLog").addEventListener("click",async()=>{
  if(!lastReport)return;
  const json=JSON.stringify(lastReport,null,2);
- try{
-  await navigator.clipboard.writeText(json);
- }catch(err){
-  const area=document.createElement("textarea");
-  area.value=json;area.style.position="fixed";area.style.opacity="0";
+ try{await navigator.clipboard.writeText(json);}
+ catch(err){
+  const area=document.createElement("textarea");area.value=json;
+  area.style.position="fixed";area.style.opacity="0";
   document.body.appendChild(area);area.select();
   const ok=document.execCommand("copy");area.remove();
   if(!ok){alert("JSONをコピーできませんでした。ブラウザのコピー権限を確認してください。");return;}
@@ -362,6 +432,5 @@ document.getElementById("copyLog").addEventListener("click",async()=>{
  const b=document.getElementById("copyLog"),original=b.textContent;
  b.textContent="JSONをコピーしました";setTimeout(()=>b.textContent=original,1600);
 });
-
 </script>
 </body></html>
