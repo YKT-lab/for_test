@@ -210,6 +210,48 @@ function describe(e){
  if(e.type==="result")return ["切り抜き矩形を確定",JSON.stringify(e,null,2)];
  return [e.type,JSON.stringify(e)];
 }
+function buildCompactReport(result, elapsedSeconds, error=null){
+ const info=events.find(e=>e.type==="info");
+ const edgeAnalysis={};
+ for(const side of ["top","bottom","left","right"]){
+  const p=events.find(e=>e.type==="edge-profile"&&e.side===side);
+  const c=events.find(e=>e.type==="edge-candidate"&&e.side===side);
+  const rejected=events.find(e=>e.type==="edge-rejected"&&e.side===side);
+  edgeAnalysis[side]=p?{
+   baseTexture:p.baseTexture,
+   baseEdge:p.baseEdge,
+   threshold:p.threshold,
+   minDepth:p.minDepth,
+   maxDepth:p.maxDepth,
+   sampleCount:p.sampleCount,
+   transition:p.transition?{
+    depth:p.transition.depth,
+    textureBefore:p.transition.textureBefore,
+    textureAfter:p.transition.textureAfter,
+    edgeBefore:p.transition.edgeBefore,
+    threshold:p.transition.threshold
+   }:null,
+   status:c?"candidate":rejected?"rejected":"no-transition",
+   ...(rejected?{reason:rejected.reason}:{})
+  }:{status:"not-analyzed"};
+ }
+ const failure=events.find(e=>e.type==="failure");
+ const pairs=events.filter(e=>e.type==="pair-rejected").map(e=>({axis:e.axis,reason:e.reason}));
+ return {
+  schemaVersion:4,
+  algorithm:"edge-texture-transition-v2",
+  createdAt:new Date().toISOString(),
+  image:currentFile,
+  dimensions:info?{width:info.width,height:info.height,pixels:info.pixels}:null,
+  config:info?.config||null,
+  edgeAnalysis,
+  pairRejections:pairs,
+  finalResult:error?{status:"error",message:error.message||String(error)}:
+   result?{status:"success",normalizedRect:result}:
+   {status:"not-found",reason:failure?.reason||"対向する境界を確認できない"},
+  elapsedSeconds:elapsedSeconds??null
+ };
+}
 function draw(){
  if(!image)return;
  const maxW=1100,maxH=760,scale=Math.min(1,maxW/image.naturalWidth,maxH/image.naturalHeight);
@@ -237,14 +279,14 @@ runEl.addEventListener("click",async()=>{
    draw();
   });
   const elapsed=(performance.now()-started)/1000;
-  lastReport={schemaVersion:3,algorithm:"edge-texture-transition-v2",createdAt:new Date().toISOString(),image:currentFile,dimensions:{width:image.naturalWidth,height:image.naturalHeight,pixels:image.naturalWidth*image.naturalHeight},analysis:{resolution:"original",sampling:"evenly spaced positions along each edge; luminance samples retained at every scan depth",luminanceFormula:"0.2126R + 0.7152G + 0.0722B",alphaRule:"alpha < 128 is invalid",metrics:["meanLuminance","luminanceStandardDeviation(texture)","meanAdjacentLuminanceDifference(edge)","validRatio"],reanalysisLimit:"Can recompute thresholds and metrics from retained samples; cannot recover unsampled pixels or full 2D spatial structure."},events:[...events],edgeProfiles:events.filter(e=>e.type==="edge-profile"),finalResult:result?{status:"success",normalizedRect:result}:{status:"not-found"},elapsedSeconds:elapsed};
+  lastReport=buildCompactReport(result,elapsed);
   document.getElementById("copyLog").disabled=false;
   document.getElementById("status").textContent=result?"成功":"失敗";
   document.getElementById("status").className=result?"good":"bad";
   document.getElementById("resultText").textContent=result?"検出成功：青枠が最終的な切り抜き範囲です。":"検出できませんでした。ログの「検出失敗」または候補なしの辺を確認してください。";
   log("time","処理時間",elapsed+" 秒");
  }catch(err){
-  lastReport={schemaVersion:3,algorithm:"edge-texture-transition-v2",createdAt:new Date().toISOString(),image:currentFile,dimensions:image?{width:image.naturalWidth,height:image.naturalHeight,pixels:image.naturalWidth*image.naturalHeight}:null,analysis:{resolution:"original",sampling:"evenly spaced edge samples",luminanceFormula:"0.2126R + 0.7152G + 0.0722B"},events:[...events],edgeProfiles:events.filter(e=>e.type==="edge-profile"),finalResult:{status:"error",message:err?.message||String(err),stack:err?.stack||null}};
+  lastReport=buildCompactReport(null,null,err);
   document.getElementById("copyLog").disabled=false;
   document.getElementById("status").textContent="エラー";document.getElementById("status").className="bad";
   log("error","処理中にエラー",err?.stack||err?.message||String(err));
