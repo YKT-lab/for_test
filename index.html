@@ -62,128 +62,182 @@ h2{font-size:16px;margin:0 0 12px}.hint{font-size:12px;color:var(--muted);margin
 </main>
 <script>
 async function detectStructuralCropBounds(image, report = () => {}) {
-  const width=image.naturalWidth||image.width;
-  const height=image.naturalHeight||image.height;
-  if(!width||!height) return null;
+  const sourceWidth=image.naturalWidth||image.width;
+  const sourceHeight=image.naturalHeight||image.height;
+  if(!sourceWidth||!sourceHeight) return null;
 
+  // 解析負荷を抑えつつ、細い境界も残せるよう最大辺を720pxに縮小する。
+  const maxSide=720;
+  const scale=Math.min(1,maxSide/Math.max(sourceWidth,sourceHeight));
+  const width=Math.max(2,Math.round(sourceWidth*scale));
+  const height=Math.max(2,Math.round(sourceHeight*scale));
   const canvas=document.createElement("canvas");
   canvas.width=width; canvas.height=height;
   const ctx=canvas.getContext("2d",{willReadFrequently:true});
   if(!ctx) throw new Error("解析用Canvasを作成できません");
   ctx.drawImage(image,0,0,width,height);
-  const pixels=ctx.getImageData(0,0,width,height).data;
+  const rgba=ctx.getImageData(0,0,width,height).data;
 
   const CONFIG={
-    sampleCount:Math.min(160,Math.max(64,Math.round(Math.max(width,height)/8))),
-    maxScanRatio:0.42,
-    minMarginRatio:0.025,
-    baselineRatio:0.012,
-    persistenceSamples:4,
-    textureMultiplier:2.6,
-    textureOffset:4.5,
-    minTextureRise:8,
-    minCropRatio:0.08,
-    minInnerTexture:10
+    maxAnalysisSide:maxSide,
+    colorEdgeThreshold:24,
+    minBoundaryMarginRatio:0.025,
+    maxBoundaryMarginRatio:0.46,
+    candidateCountPerAxis:22,
+    candidateSeparation:3,
+    sideSupportThreshold:0.35,
+    minSideSupport:0.48,
+    minMeanEdge:13,
+    minCropRatio:0.06,
+    minInteriorAreaRatio:0.012,
+    sideSampleRatio:0.62
   };
-  const luminance=(r,g,b)=>0.2126*r+0.7152*g+0.0722*b;
-  function pixel(x,y){
-    const i=(y*width+x)*4;
-    return [pixels[i],pixels[i+1],pixels[i+2],pixels[i+3]];
+  const count=width*height;
+  const r=new Float32Array(count),g=new Float32Array(count),b=new Float32Array(count),valid=new Uint8Array(count);
+  for(let i=0,p=0;i<count;i++,p+=4){
+    if(rgba[p+3]<128) continue;
+    valid[i]=1;r[i]=rgba[p];g[i]=rgba[p+1];b[i]=rgba[p+2];
   }
-  function profile(side){
-    const horizontal=side==="top"||side==="bottom";
-    const length=horizontal?width:height;
-    const maxDepth=Math.floor((horizontal?height:width)*CONFIG.maxScanRatio);
-    const n=Math.min(CONFIG.sampleCount,length);
-    const rows=[];
-    for(let d=0;d<=maxDepth;d++){
-      const vals=[];
-      for(let j=0;j<n;j++){
-        const p=Math.round(j*(length-1)/(n-1));
-        const x=horizontal?p:(side==="left"?d:width-1-d);
-        const y=horizontal?(side==="top"?d:height-1-d):p;
-        const c=pixel(x,y);
-        vals.push(c[3]<128?null:luminance(c[0],c[1],c[2]));
-      }
-      const valid=vals.filter(v=>v!==null);
-      if(valid.length<n*0.8){rows.push({depth:d,texture:0,edge:0,mean:null,validRatio:valid.length/n,samples:vals});continue;}
-      const mean=valid.reduce((a,b)=>a+b,0)/valid.length;
-      const variance=valid.reduce((a,b)=>a+(b-mean)**2,0)/valid.length;
-      let edge=0,count=0;
-      for(let i=1;i<vals.length;i++) if(vals[i]!==null&&vals[i-1]!==null){edge+=Math.abs(vals[i]-vals[i-1]);count++}
-      rows.push({depth:d,texture:Math.sqrt(variance),edge:count?edge/count:0,mean,validRatio:valid.length/n,samples:vals.map(v=>v===null?null:Math.round(v*10)/10)});
-    }
-    return {side,length,maxDepth,rows};
+  // RGBの色差を使うため、灰色以外の色境界や明度が近い色同士の境界も候補になる。
+  const gx=new Float32Array(count),gy=new Float32Array(count);
+  for(let y=0;y<height;y++) for(let x=1;x<width;x++){
+    const i=y*width+x,j=i-1;
+    if(valid[i]&&valid[j]) gx[i]=Math.hypot(r[i]-r[j],g[i]-g[j],b[i]-b[j]);
   }
-  function median(a){if(!a.length)return 0;const v=[...a].sort((x,y)=>x-y);return v[Math.floor(v.length/2)]}
-  function detectSide(side){
-    const p=profile(side);
-    const baseCount=Math.max(3,Math.floor((p.maxDepth+1)*CONFIG.baselineRatio));
-    const base=p.rows.slice(0,baseCount).map(x=>x.texture);
-    const baseTexture=median(base);
-    const baseEdge=median(p.rows.slice(0,baseCount).map(x=>x.edge||0));
-    const threshold=Math.max(baseTexture*CONFIG.textureMultiplier+CONFIG.textureOffset,baseTexture+CONFIG.minTextureRise);
-    const minDepth=Math.max(3,Math.round(p.length*CONFIG.minMarginRatio));
-    const required=CONFIG.persistenceSamples;
-    let found=null;
-    for(let d=minDepth;d<=p.maxDepth-required;d++){
-      const window=p.rows.slice(d,d+required);
-      const sustained=window.every(v=>v.texture>=threshold && v.texture>=CONFIG.minInnerTexture);
-      const before=p.rows.slice(Math.max(0,d-required),d);
-      const outerStillQuiet=before.length>=2 && median(before.map(v=>v.texture))<threshold;
-      if(sustained&&outerStillQuiet){
-        found={depth:d,textureBefore:median(before.map(v=>v.texture)),textureAfter:median(window.map(v=>v.texture)),edgeBefore:baseEdge,threshold};
-        break;
-      }
-    }
-    const event={type:"edge-profile",side,length:p.length,maxDepth:p.maxDepth,sampleCount:p.rows[0]?.samples?.length||0,baseTexture,baseEdge,threshold,minDepth,transition:found,rows:p.rows};
-    report(event);
-    if(!found){
-      report({type:"edge-rejected",side,reason:"外側の低テクスチャ領域から内側への持続的な変化を確認できない"});
-      return null;
-    }
-    report({type:"edge-candidate",side,...found});
-    return {side,depth:found.depth,confidence:Math.min(1,(found.textureAfter+1)/(threshold+1))};
+  for(let y=1;y<height;y++) for(let x=0;x<width;x++){
+    const i=y*width+x,j=i-width;
+    if(valid[i]&&valid[j]) gy[i]=Math.hypot(r[i]-r[j],g[i]-g[j],b[i]-b[j]);
   }
 
-  report({type:"info",width,height,pixels:width*height,algorithm:"edge-texture-transition-v2",config:CONFIG});
+  const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+  const threshold=CONFIG.colorEdgeThreshold;
+  const xMin=Math.max(2,Math.round(width*CONFIG.minBoundaryMarginRatio));
+  const xMax=Math.min(width-2,Math.round(width*(1-CONFIG.minBoundaryMarginRatio)));
+  const yMin=Math.max(2,Math.round(height*CONFIG.minBoundaryMarginRatio));
+  const yMax=Math.min(height-2,Math.round(height*(1-CONFIG.minBoundaryMarginRatio)));
+
+  function lineMetric(axis,pos,from,to){
+    const horizontal=axis==="horizontal";
+    const length=Math.max(1,to-from);
+    const values=[];
+    let supported=0,sum=0,validCount=0;
+    const step=Math.max(1,Math.floor(length/180));
+    for(let t=from;t<to;t+=step){
+      const i=horizontal?pos*width+t:t*width+pos;
+      const v=horizontal?gy[i]:gx[i];
+      if(!valid[i]) continue;
+      validCount++;sum+=v;
+      if(v>=threshold)supported++;
+      values.push(v);
+    }
+    return {
+      support:validCount?supported/validCount:0,
+      mean:validCount?sum/validCount:0,
+      validRatio:validCount/Math.max(1,Math.ceil(length/step))
+    };
+  }
+  function makeCandidates(axis){
+    const horizontal=axis==="horizontal";
+    const total=horizontal?height:width;
+    const low=horizontal?yMin:xMin,high=horizontal?yMax:xMax;
+    const from=Math.round((horizontal?width:height)*0.2);
+    const to=Math.round((horizontal?width:height)*0.8);
+    const list=[];
+    for(let pos=low;pos<=high;pos++){
+      const m=lineMetric(axis,pos,from,to);
+      const score=m.mean*(0.35+0.65*m.support);
+      list.push({pos,score,support:m.support,mean:m.mean});
+    }
+    list.sort((a,b)=>b.score-a.score);
+    const chosen=[];
+    for(const c of list){
+      if(chosen.every(v=>Math.abs(v.pos-c.pos)>=CONFIG.candidateSeparation)){
+        chosen.push(c);
+        if(chosen.length>=CONFIG.candidateCountPerAxis)break;
+      }
+    }
+    chosen.sort((a,b)=>a.pos-b.pos);
+    report({type:"candidate-summary",axis,count:chosen.length,top:chosen.slice().sort((a,b)=>b.score-a.score).slice(0,8)});
+    return chosen;
+  }
+  const horizontal=makeCandidates("horizontal");
+  const vertical=makeCandidates("vertical");
+
+  function sideScore(axis,pos,from,to){
+    const m=lineMetric(axis,pos,from,to);
+    return {...m,score:m.support*0.72+Math.min(1,m.mean/55)*0.28};
+  }
+  function evaluateRect(left,right,top,bottom){
+    const w=right-left,h=bottom-top;
+    if(w<width*CONFIG.minCropRatio||h<height*CONFIG.minCropRatio)return null;
+    if(w*h/(width*height)<CONFIG.minInteriorAreaRatio)return null;
+    const insetX=Math.round(w*(1-CONFIG.sideSampleRatio)/2);
+    const insetY=Math.round(h*(1-CONFIG.sideSampleRatio)/2);
+    const sides={
+      top:sideScore("horizontal",top,left+insetX,right-insetX),
+      bottom:sideScore("horizontal",bottom,left+insetX,right-insetX),
+      left:sideScore("vertical",left,top+insetY,bottom-insetY),
+      right:sideScore("vertical",right,top+insetY,bottom-insetY)
+    };
+    const vals=Object.values(sides);
+    const minSupport=Math.min(...vals.map(v=>v.support));
+    const meanSupport=vals.reduce((s,v)=>s+v.support,0)/4;
+    const meanEdge=vals.reduce((s,v)=>s+v.mean,0)/4;
+    const score=minSupport*0.55+meanSupport*0.25+Math.min(1,meanEdge/70)*0.20;
+    if(vals.some(v=>v.validRatio<0.8))return null;
+    return {left,right,top,bottom,w,h,sides,minSupport,meanSupport,meanEdge,score};
+  }
+
+  let best=null;
+  let tested=0;
+  for(let ti=0;ti<horizontal.length;ti++) for(let bi=ti+1;bi<horizontal.length;bi++){
+    const top=horizontal[ti].pos,bottom=horizontal[bi].pos;
+    if(bottom-top<height*CONFIG.minCropRatio)continue;
+    for(let li=0;li<vertical.length;li++) for(let ri=li+1;ri<vertical.length;ri++){
+      const left=vertical[li].pos,right=vertical[ri].pos;
+      if(right-left<width*CONFIG.minCropRatio)continue;
+      tested++;
+      const candidate=evaluateRect(left,right,top,bottom);
+      if(candidate&&(!best||candidate.score>best.score))best=candidate;
+    }
+  }
+  report({type:"rectangle-search",tested,valid:!!best,bestScore:best?.score??null});
+
   const sides=["top","bottom","left","right"];
-  const found=sides.map(detectSide).filter(Boolean);
-  const bySide=Object.fromEntries(found.map(x=>[x.side,x]));
-  const top=bySide.top?.depth||0;
-  const bottom=bySide.bottom?.depth||0;
-  const left=bySide.left?.depth||0;
-  const right=bySide.right?.depth||0;
-
-  // 片側だけの変化は、画像内の模様や陰影の可能性があるため切り抜きに使わない。
-  const verticalPair=Boolean(bySide.top&&bySide.bottom);
-  const horizontalPair=Boolean(bySide.left&&bySide.right);
-  if(Boolean(bySide.top)!==Boolean(bySide.bottom))
-    report({type:"pair-rejected",axis:"vertical",reason:"上端・下端の両方で境界遷移を確認できない"});
-  if(Boolean(bySide.left)!==Boolean(bySide.right))
-    report({type:"pair-rejected",axis:"horizontal",reason:"左端・右端の両方で境界遷移を確認できない"});
-
-  if(!verticalPair&&!horizontalPair){
-    report({type:"failure",reason:"対向する2辺の境界を確認できない。誤切り抜きを避けるため結果なし"});
+  if(!best){
+    report({type:"failure",reason:"4辺がそろった矩形候補を確認できない。片側だけの境界や不確かな候補は採用しない"});
     return null;
   }
-  const cropTop=verticalPair?top:0;
-  const cropBottom=verticalPair?height-bottom:height;
-  const cropLeft=horizontalPair?left:0;
-  const cropRight=horizontalPair?width-right:width;
-  const cropWidth=cropRight-cropLeft;
-  const cropHeight=cropBottom-cropTop;
-  if(cropWidth<width*CONFIG.minCropRatio||cropHeight<height*CONFIG.minCropRatio){
-    report({type:"failure",reason:"検出された矩形が小さすぎる"});
+  for(const side of sides){
+    const metric=best.sides[side];
+    report({
+      type:metric.support>=CONFIG.minSideSupport&&metric.mean>=CONFIG.minMeanEdge?"edge-candidate":"edge-rejected",
+      side,depth:side==="top"?best.top:side==="bottom"?height-best.bottom:side==="left"?best.left:width-best.right,
+      support:metric.support,meanEdge:metric.mean,score:metric.score,
+      reason:metric.support<CONFIG.minSideSupport||metric.mean<CONFIG.minMeanEdge?"辺の連続性または色差が不足":undefined
+    });
+  }
+  if(best.minSupport<CONFIG.minSideSupport||best.meanEdge<CONFIG.minMeanEdge){
+    report({type:"failure",reason:"矩形の4辺すべてに十分な連続性のある色境界がありません"});
     return null;
   }
-  const cropArea=(cropWidth*cropHeight)/(width*height);
+  const cropArea=(best.w*best.h)/(width*height);
   if(cropArea>0.985){
     report({type:"failure",reason:"切り抜き面積が元画像の98.5%以上。意味のある余白を確認できない"});
     return null;
   }
-  const result={x:cropLeft/width,y:cropTop/height,w:cropWidth/width,h:cropHeight/height};
-  report({type:"result",boundaries:{top:cropTop,bottom:height-cropBottom,left:cropLeft,right:width-cropRight},confirmedSides:found.map(x=>x.side),box:result,cropArea});
+  const result={
+    x:best.left/width,y:best.top/height,
+    w:best.w/width,h:best.h/height
+  };
+  report({
+    type:"result",
+    boundaries:{top:best.top,bottom:height-best.bottom,left:best.left,right:width-best.right},
+    confirmedSides:sides,
+    box:result,cropArea,
+    score:best.score,
+    sideSupport:Object.fromEntries(sides.map(s=>[s,best.sides[s].support]))
+  });
   return result;
 }
 
@@ -200,10 +254,11 @@ function fmt(n){return typeof n==="number"?n.toFixed(4):String(n)}
 function describe(e){
  if(e.type==="info")return ["画像読込・解析準備",e.width+" × "+e.height+" px / "+e.pixels.toLocaleString()+" pixels"];
  if(e.type==="scan"||e.type==="edge-profile")return ["走査開始："+e.side,"辺の長さ "+e.length+" px / 最大走査深度 "+e.maxDepth+" px"];
- if(e.type==="candidate"||e.type==="edge-candidate")return ["候補検出："+e.side,"深さ "+e.depth+" px / 区間 "+e.start+"–"+e.end+" px / 長さ "+e.length+" px\n密度 "+fmt(e.density)+" / 持続性 "+fmt(e.persistence)+" / 直線性 "+fmt(e.straightness)+" / score "+fmt(e.score)+"\n量子化色 "+JSON.stringify(e.color)];
- if(e.type==="no-candidate"||e.type==="edge-rejected")return ["候補なし："+e.side,e.reason||e.message];
+ if(e.type==="candidate"||e.type==="edge-candidate")return ["境界候補："+e.side,"境界位置 "+e.depth+" px / support "+fmt(e.support)+" / 平均色差 "+fmt(e.meanEdge)+" / score "+fmt(e.score)];
+ if(e.type==="no-candidate"||e.type==="edge-rejected")return ["境界不採用："+e.side,e.reason||("support "+fmt(e.support)+" / 平均色差 "+fmt(e.meanEdge))];
  if(e.type==="failure"||e.type==="pair-rejected")return ["検出失敗",e.reason||e.message];
- if(e.type==="candidate-summary")return ["候補数",String(e.count)];
+ if(e.type==="candidate-summary")return ["候補数："+e.axis,JSON.stringify(e.top||[])];
+ if(e.type==="rectangle-search")return ["矩形候補の総合評価","評価数 "+e.tested+" / 最良候補 "+(e.valid?"あり":"なし")+" / score "+fmt(e.bestScore)];
  if(e.type==="groups")return ["共通色グループ",JSON.stringify(e.groups,null,2)];
  if(e.type==="confirmed"||e.type==="edge-candidate")return ["最終確認："+e.side,"境界位置 "+e.depth+" px / score "+fmt(e.score)];
  
@@ -239,7 +294,7 @@ function buildCompactReport(result, elapsedSeconds, error=null){
  const pairs=events.filter(e=>e.type==="pair-rejected").map(e=>({axis:e.axis,reason:e.reason}));
  return {
   schemaVersion:4,
-  algorithm:"edge-texture-transition-v2",
+  algorithm:"color-independent-rectangle-v1",
   createdAt:new Date().toISOString(),
   image:currentFile,
   dimensions:info?{width:info.width,height:info.height,pixels:info.pixels}:null,
